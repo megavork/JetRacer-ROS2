@@ -2,10 +2,10 @@
 """
 Hardware-Aware RRT* Local Path Planner
 
-This node implements a purely local RRT* planner that uses LiDAR data to build
-an egocentric occupancy grid, plans a path to a wandering goal (or avoids obstacles
-while trying to drive forward), and follows the path using a built-in Pure Pursuit
-controller. Output goes to `cmd_vel_rrt` (twist_mux priority 6).
+This node implements a local RRT* planner that uses LiDAR data to build an
+egocentric occupancy grid, plans toward a user-selected RViz goal, and follows
+the path using a built-in Pure Pursuit controller. Output goes to `cmd_vel_rrt`
+(twist_mux priority 6).
 """
 
 import math
@@ -17,11 +17,30 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 import tf2_ros
 
-from geometry_msgs.msg import Twist, PointStamped, Point, PoseStamped
+from geometry_msgs.msg import Twist, Point, PoseStamped
 from rcl_interfaces.msg import SetParametersResult
 from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import OccupancyGrid, Path
 from visualization_msgs.msg import Marker, MarkerArray
+
+
+def transform_point_2d(x, y, translation_x, translation_y, yaw):
+    """Transform an XY point using a planar translation and rotation."""
+    cos_yaw = math.cos(yaw)
+    sin_yaw = math.sin(yaw)
+    return (
+        translation_x + x * cos_yaw - y * sin_yaw,
+        translation_y + x * sin_yaw + y * cos_yaw,
+    )
+
+
+def limit_goal_distance(x, y, max_distance):
+    """Keep a local planning waypoint within the planner's receding horizon."""
+    distance = math.hypot(x, y)
+    if distance <= max_distance:
+        return x, y
+    scale = max_distance / distance
+    return x * scale, y * scale
 
 
 class RRTNode:
@@ -59,11 +78,13 @@ class RRTStarPlanner(Node):
 
         # Controller & Vehicle constraints
         self.declare_parameter('pure_pursuit_lookahead', 0.6)
-        self.declare_parameter('max_speed', 0.3)
-        self.declare_parameter('safe_mode_max_speed_ms', 0.20)
-        self.declare_parameter('wheelbase', 0.14)
+        self.declare_parameter('max_speed', 0.5)
+        self.declare_parameter('safe_mode_max_speed_ms', 0.10)
+        self.declare_parameter('wheelbase', 0.255)
         self.declare_parameter('max_steering_angle', 0.6)
-        self.declare_parameter('min_turning_radius', 0.25)
+        self.declare_parameter('min_turning_radius', 0.40)
+        self.declare_parameter('local_goal_horizon', 2.0)
+        self.declare_parameter('scan_stride', 2)
 
         # Toggles
         self.declare_parameter('start', False)
@@ -78,6 +99,8 @@ class RRTStarPlanner(Node):
         self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, self)
         
         self.create_subscription(LaserScan, 'scan', self._scan_callback, qos_profile_sensor_data)
+        self._goal_sub = self.create_subscription(
+            PoseStamped, 'goal_pose', self._goal_callback, 10)
         
         # Publishers
         self._cmd_pub = self.create_publisher(Twist, 'cmd_vel_rrt', 10)
@@ -87,7 +110,8 @@ class RRTStarPlanner(Node):
 
         # Grid state
         self._grid = None
-        self._last_scan_time = 0.0
+        self._last_scan_time = None
+        self._goal_pose = None
         self._base_frame = 'base_footprint'
 
         # Main planning timer
@@ -100,17 +124,33 @@ class RRTStarPlanner(Node):
         def fetch(name):
             return updates.get(name, self.get_parameter(name).value) if updates else self.get_parameter(name).value
 
-        self._max_time = fetch('max_planning_time_ms') / 1000.0
-        self._max_iter = fetch('max_iterations')
+        resolution = float(fetch('grid_resolution'))
+        if not math.isfinite(resolution) or resolution <= 0.0:
+            raise ValueError('grid_resolution must be a finite positive number')
+        step = float(fetch('step_size'))
+        if not math.isfinite(step) or step <= 0.0:
+            raise ValueError('step_size must be a finite positive number')
+        min_turning_radius = float(fetch('min_turning_radius'))
+        if not math.isfinite(min_turning_radius) or min_turning_radius <= 0.0:
+            raise ValueError('min_turning_radius must be a finite positive number')
+        goal_horizon = float(fetch('local_goal_horizon'))
+        if not math.isfinite(goal_horizon) or goal_horizon <= 0.0:
+            raise ValueError('local_goal_horizon must be a finite positive number')
+        scan_stride = int(fetch('scan_stride'))
+        if scan_stride < 1:
+            raise ValueError('scan_stride must be at least 1')
+
+        self._max_time = float(fetch('max_planning_time_ms')) / 1000.0
+        self._max_iter = int(fetch('max_iterations'))
         self._dry_run = fetch('dry_run')
         self._safe_mode = fetch('safe_mode')
         
-        self._res = fetch('grid_resolution')
+        self._res = resolution
         self._gw = int(fetch('grid_width_m') / self._res)
         self._gh = int(fetch('grid_height_m') / self._res)
         self._inflate_cells = int(fetch('inflation_radius') / self._res)
         
-        self._step = fetch('step_size')
+        self._step = step
         self._search_r = fetch('search_radius')
         self._goal_tol = fetch('goal_tolerance')
         self._goal_rate = fetch('goal_sample_rate')
@@ -120,7 +160,9 @@ class RRTStarPlanner(Node):
         self._safe_v = fetch('safe_mode_max_speed_ms')
         self._wheelbase = fetch('wheelbase')
         self._max_steer = fetch('max_steering_angle')
-        self._min_turn_r = fetch('min_turning_radius')
+        self._min_turn_r = min_turning_radius
+        self._goal_horizon = goal_horizon
+        self._scan_stride = scan_stride
         self._start_enabled = fetch('start')
         self._show_markers = fetch('enable_markers')
 
@@ -130,12 +172,19 @@ class RRTStarPlanner(Node):
 
     def _param_callback(self, params):
         updated = {p.name: p.value for p in params}
-        self._load_params(updated)
+        was_enabled = self._start_enabled
+        try:
+            self._load_params(updated)
+        except (TypeError, ValueError, ZeroDivisionError) as error:
+            return SetParametersResult(successful=False, reason=str(error))
+        if was_enabled and not self._start_enabled:
+            self._goal_pose = None
+            self._publish_stop()
         return SetParametersResult(successful=True)
 
     def _world_to_grid(self, x, y):
-        gx = int((x - self._origin_x) / self._res)
-        gy = int((y - self._origin_y) / self._res)
+        gx = math.floor((x - self._origin_x) / self._res)
+        gy = math.floor((y - self._origin_y) / self._res)
         return gx, gy
 
     def _grid_to_world(self, gx, gy):
@@ -146,8 +195,28 @@ class RRTStarPlanner(Node):
     def _is_valid(self, x, y):
         gx, gy = self._world_to_grid(x, y)
         if 0 <= gx < self._gw and 0 <= gy < self._gh:
+            # Unknown and occupied cells are both unsafe for motion.
             return self._grid[gy, gx] == 0
         return False
+
+    def _mark_ray(self, grid, start_x, start_y, end_x, end_y, obstacle_hit):
+        """Mark observed free cells along a LiDAR ray and its hit, if any."""
+        distance = math.hypot(end_x - start_x, end_y - start_y)
+        steps = max(1, int(math.ceil(distance / (self._res * 0.5))))
+        for index in range(steps + 1):
+            if obstacle_hit and index == steps:
+                continue
+            fraction = index / steps
+            x = start_x + fraction * (end_x - start_x)
+            y = start_y + fraction * (end_y - start_y)
+            gx, gy = self._world_to_grid(x, y)
+            if 0 <= gx < self._gw and 0 <= gy < self._gh and grid[gy, gx] != 100:
+                grid[gy, gx] = 0
+
+        if obstacle_hit:
+            gx, gy = self._world_to_grid(end_x, end_y)
+            if 0 <= gx < self._gw and 0 <= gy < self._gh:
+                grid[gy, gx] = 100
 
     def _check_collision(self, n1, n2):
         """Bresenham-like collision check."""
@@ -163,82 +232,150 @@ class RRTStarPlanner(Node):
                 return False
         return True
 
-    def _scan_callback(self, msg: LaserScan):
-        """Build local occupancy grid from laser scan."""
-        self._last_scan_time = time.time()
-        
-        # Initialize an empty grid (0 = free, 100 = occupied)
-        grid = np.zeros((self._gh, self._gw), dtype=np.int8)
+    def _goal_callback(self, msg: PoseStamped):
+        if not self._start_enabled:
+            self.get_logger().warn("RRT planner is disabled; goal ignored.")
+            return
+        if not msg.header.frame_id:
+            self.get_logger().error("Ignoring goal with an empty frame_id.")
+            self._goal_pose = None
+            self._publish_stop()
+            return
+        x = msg.pose.position.x
+        y = msg.pose.position.y
+        if not math.isfinite(x) or not math.isfinite(y):
+            self.get_logger().error("Ignoring goal with non-finite coordinates.")
+            self._goal_pose = None
+            self._publish_stop()
+            return
 
+        self._goal_pose = msg
+        self.get_logger().info(
+            f"Received local-planner goal in frame '{msg.header.frame_id}'.")
+
+    def _resolve_local_goal(self):
+        """Transform the RViz goal into base coordinates and apply the local horizon."""
+        goal = self._goal_pose
+        if goal is None:
+            return None
+
+        if goal.header.frame_id == self._base_frame:
+            goal_x = goal.pose.position.x
+            goal_y = goal.pose.position.y
+        else:
+            try:
+                transform = self._tf_buffer.lookup_transform(
+                    self._base_frame, goal.header.frame_id, rclpy.time.Time())
+            except tf2_ros.TransformException as error:
+                self.get_logger().warn(
+                    f"Cannot transform goal from '{goal.header.frame_id}' to "
+                    f"'{self._base_frame}': {error}",
+                    throttle_duration_sec=2.0)
+                return None
+
+            rotation = transform.transform.rotation
+            yaw = math.atan2(
+                2.0 * (rotation.w * rotation.z + rotation.x * rotation.y),
+                1.0 - 2.0 * (rotation.y * rotation.y + rotation.z * rotation.z))
+            translation = transform.transform.translation
+            goal_x, goal_y = transform_point_2d(
+                goal.pose.position.x, goal.pose.position.y,
+                translation.x, translation.y, yaw)
+
+        if not math.isfinite(goal_x) or not math.isfinite(goal_y):
+            self.get_logger().error("Resolved goal has non-finite coordinates.")
+            self._goal_pose = None
+            self._publish_stop()
+            return None
+
+        if math.hypot(goal_x, goal_y) <= self._goal_tol:
+            self.get_logger().info("Goal reached.")
+            self._goal_pose = None
+            self._publish_stop()
+            return None
+
+        if goal_x <= 0.0:
+            self.get_logger().warn(
+                "Goal is at or behind the vehicle. Select a goal in front of it.")
+            self._goal_pose = None
+            self._publish_stop()
+            return None
+
+        return limit_goal_distance(goal_x, goal_y, self._goal_horizon)
+
+    def _scan_callback(self, msg: LaserScan):
+        """Build an egocentric grid; cells without LiDAR evidence stay unknown."""
         try:
-            # Transform from laser frame to base_footprint
             trans = self._tf_buffer.lookup_transform(
                 self._base_frame, msg.header.frame_id,
                 rclpy.time.Time())
-            
-            # Simplified transform assuming 2D rigid transform (yaw & translation)
-            qx = trans.transform.rotation.x
-            qy = trans.transform.rotation.y
-            qz = trans.transform.rotation.z
-            qw = trans.transform.rotation.w
-            yaw = math.atan2(2.0*(qw*qz + qx*qy), 1.0 - 2.0*(qy*qy + qz*qz))
-            tx = trans.transform.translation.x
-            ty = trans.transform.translation.y
+        except tf2_ros.TransformException as error:
+            self.get_logger().warn(
+                f"Cannot transform scan from '{msg.header.frame_id}' to "
+                f"'{self._base_frame}': {error}",
+                throttle_duration_sec=2.0)
+            return
 
-            angles = np.linspace(msg.angle_min, msg.angle_max, len(msg.ranges))
-            ranges = np.array(msg.ranges)
-            
-            # Filter valid ranges
-            valid = (ranges >= msg.range_min) & (ranges <= msg.range_max) & np.isfinite(ranges)
-            
-            # To laser frame Cartesian
-            lx = ranges[valid] * np.cos(angles[valid])
-            ly = ranges[valid] * np.sin(angles[valid])
+        rotation = trans.transform.rotation
+        yaw = math.atan2(
+            2.0 * (rotation.w * rotation.z + rotation.x * rotation.y),
+            1.0 - 2.0 * (rotation.y * rotation.y + rotation.z * rotation.z))
+        tx = trans.transform.translation.x
+        ty = trans.transform.translation.y
 
-            # To base footprint
-            bx = tx + lx * math.cos(yaw) - ly * math.sin(yaw)
-            by = ty + lx * math.sin(yaw) + ly * math.cos(yaw)
+        grid = np.full((self._gh, self._gw), -1, dtype=np.int8)
 
-            # Map to grid
-            g_xs = ((bx - self._origin_x) / self._res).astype(np.int32)
-            g_ys = ((by - self._origin_y) / self._res).astype(np.int32)
-            
-            # Bounds check
-            in_bounds = (g_xs >= 0) & (g_xs < self._gw) & (g_ys >= 0) & (g_ys < self._gh)
-            g_xs = g_xs[in_bounds]
-            g_ys = g_ys[in_bounds]
+        # The known robot footprint is clear unless LiDAR reports a hit there.
+        x_centers = self._origin_x + (np.arange(self._gw) + 0.5) * self._res
+        y_centers = self._origin_y + (np.arange(self._gh) + 0.5) * self._res
+        footprint = (
+            (np.abs(x_centers[np.newaxis, :]) <= 0.165) &
+            (np.abs(y_centers[:, np.newaxis]) <= 0.115))
+        grid[footprint] = 0
 
-            # Mark occupied
-            grid[g_ys, g_xs] = 100
+        beam_indices = list(range(0, len(msg.ranges), self._scan_stride))
+        if msg.ranges and beam_indices[-1] != len(msg.ranges) - 1:
+            beam_indices.append(len(msg.ranges) - 1)
 
-            # Inflate obstacles using a simple morphological dilation
-            if self._inflate_cells > 0:
-                # We do a fast bounding-box inflation to save CPU
-                inflated = np.copy(grid)
-                r = self._inflate_cells
-                for y, x in zip(g_ys, g_xs):
-                    y0, y1 = max(0, y - r), min(self._gh, y + r + 1)
-                    x0, x1 = max(0, x - r), min(self._gw, x + r + 1)
-                    inflated[y0:y1, x0:x1] = 100
-                grid = inflated
+        for index in beam_indices:
+            measured_range = msg.ranges[index]
+            if math.isnan(measured_range) or measured_range < msg.range_min:
+                continue
+            hit = math.isfinite(measured_range) and measured_range < msg.range_max
+            ray_range = measured_range if hit else msg.range_max
+            angle = msg.angle_min + index * msg.angle_increment + yaw
+            end_x = tx + ray_range * math.cos(angle)
+            end_y = ty + ray_range * math.sin(angle)
+            self._mark_ray(grid, tx, ty, end_x, end_y, hit)
 
-            self._grid = grid
+        if self._inflate_cells > 0:
+            occupied_y, occupied_x = np.nonzero(grid == 100)
+            inflated = np.copy(grid)
+            radius = self._inflate_cells
+            for y, x in zip(occupied_y, occupied_x):
+                for dy in range(-radius, radius + 1):
+                    for dx in range(-radius, radius + 1):
+                        if dx * dx + dy * dy > radius * radius:
+                            continue
+                        gx, gy = x + dx, y + dy
+                        if 0 <= gx < self._gw and 0 <= gy < self._gh:
+                            inflated[gy, gx] = 100
+            grid = inflated
 
-            # Publish OccupancyGrid for visualization
-            if self._show_markers:
-                grid_msg = OccupancyGrid()
-                grid_msg.header.stamp = self.get_clock().now().to_msg()
-                grid_msg.header.frame_id = self._base_frame
-                grid_msg.info.resolution = self._res
-                grid_msg.info.width = self._gw
-                grid_msg.info.height = self._gh
-                grid_msg.info.origin.position.x = self._origin_x
-                grid_msg.info.origin.position.y = self._origin_y
-                grid_msg.data = grid.flatten().tolist()
-                self._grid_pub.publish(grid_msg)
+        self._grid = grid
+        self._last_scan_time = time.monotonic()
 
-        except Exception as e:
-            self.get_logger().warn(f"Failed to process scan: {e}")
+        if self._show_markers:
+            grid_msg = OccupancyGrid()
+            grid_msg.header.stamp = self.get_clock().now().to_msg()
+            grid_msg.header.frame_id = self._base_frame
+            grid_msg.info.resolution = self._res
+            grid_msg.info.width = self._gw
+            grid_msg.info.height = self._gh
+            grid_msg.info.origin.position.x = self._origin_x
+            grid_msg.info.origin.position.y = self._origin_y
+            grid_msg.data = grid.flatten().tolist()
+            self._grid_pub.publish(grid_msg)
 
     def _publish_stop(self):
         msg = Twist()
@@ -248,24 +385,24 @@ class RRTStarPlanner(Node):
         if not self._start_enabled:
             return
 
-        if self._grid is None or (time.time() - self._last_scan_time > 1.0):
-            self.get_logger().warn("Stale LiDAR data, stopping.", throttle_duration_sec=2.0)
+        if self._goal_pose is None:
             self._publish_stop()
             return
 
-        start_time = time.time()
-        
-        # Exploratory local goal (e.g. 3m straight ahead)
-        goal_x, goal_y = 3.0, 0.0
-        
-        # If the forward goal is occupied, sample a random valid target in the front half
-        if not self._is_valid(goal_x, goal_y):
-            for _ in range(10):
-                rx = np.random.uniform(1.0, self._gw * self._res + self._origin_x)
-                ry = np.random.uniform(self._origin_y, self._origin_y + self._gh * self._res)
-                if self._is_valid(rx, ry):
-                    goal_x, goal_y = rx, ry
-                    break
+        if (self._grid is None or self._last_scan_time is None or
+                time.monotonic() - self._last_scan_time > 1.0):
+            self.get_logger().warn("Stale LiDAR data, stopping.", throttle_duration_sec=2.0)
+            self._goal_pose = None
+            self._publish_stop()
+            return
+
+        local_goal = self._resolve_local_goal()
+        if local_goal is None:
+            self._publish_stop()
+            return
+        goal_x, goal_y = local_goal
+
+        start_time = time.monotonic()
 
         nodes = [RRTNode(0.0, 0.0)]
         
@@ -277,14 +414,16 @@ class RRTStarPlanner(Node):
         best_node = None
 
         for i in range(1, self._max_iter):
-            if time.time() - start_time > self._max_time:
+            if time.monotonic() - start_time > self._max_time:
                 break
 
             # Sample
             if np.random.rand() < self._goal_rate:
                 rnd_x, rnd_y = goal_x, goal_y
             else:
-                rnd_x = np.random.uniform(self._origin_x, self._origin_x + self._gw * self._res)
+                rnd_x = np.random.uniform(
+                    max(0.0, self._origin_x),
+                    self._origin_x + self._gw * self._res)
                 rnd_y = np.random.uniform(self._origin_y, self._origin_y + self._gh * self._res)
 
             # Nearest
@@ -300,14 +439,10 @@ class RRTStarPlanner(Node):
                 nearest.y + self._step * math.sin(theta)
             )
 
-            # Kinematic constraint: prevent sharp turns (Ackermann limitation)
-            yaw_nearest = 0.0
-            if nearest.parent is not None:
-                yaw_nearest = math.atan2(nearest.y - nearest.parent.y, nearest.x - nearest.parent.x)
-            
-            angle_diff = abs(math.atan2(math.sin(theta - yaw_nearest), math.cos(theta - yaw_nearest)))
-            # A rough kinematic limit (JetRacer cannot turn on the spot)
-            if nearest.parent is not None and angle_diff > math.radians(45.0):
+            max_heading_change = 2.0 * math.asin(min(
+                1.0, self._step / (2.0 * self._min_turn_r)))
+            if not self._turn_is_feasible_at(
+                    nearest.parent, nearest, new_node, max_heading_change):
                 continue
 
             # Collision check
@@ -330,11 +465,17 @@ class RRTStarPlanner(Node):
                 d = math.hypot(new_node.x - near_node.x, new_node.y - near_node.y)
                 
                 # Rewire to new_node as parent
-                if new_node.cost + d < near_node.cost and self._check_collision(new_node, near_node):
-                    # Kinematic check for rewire
-                    yaw_new = math.atan2(new_node.y - new_node.parent.y, new_node.x - new_node.parent.x)
-                    theta_rewire = math.atan2(near_node.y - new_node.y, near_node.x - new_node.x)
-                    if abs(math.atan2(math.sin(theta_rewire - yaw_new), math.cos(theta_rewire - yaw_new))) < math.radians(45.0):
+                if (near_node.parent is not None and new_node.cost + d < near_node.cost and
+                        self._check_collision(new_node, near_node)):
+                    turn_is_feasible = self._turn_is_feasible_at(
+                        nearest, new_node, near_node, max_heading_change)
+                    if turn_is_feasible:
+                        for child in nodes:
+                            if child.parent is near_node and not self._turn_is_feasible_at(
+                                    new_node, near_node, child, max_heading_change):
+                                turn_is_feasible = False
+                                break
+                    if turn_is_feasible:
                         near_node.parent = new_node
                         near_node.cost = new_node.cost + d
 
@@ -344,14 +485,19 @@ class RRTStarPlanner(Node):
                 best_node = new_node
                 break
 
-        # If goal not reached, find node closest to goal
+        # If the exact waypoint is not reached, choose the closest forward
+        # progress point. Each candidate path remains inside observed free space.
         if not goal_reached and len(nodes) > 1:
-            active_xy = nodes_xy[:len(nodes)]
-            dists = np.sum((active_xy - [goal_x, goal_y])**2, axis=1)
-            best_node = nodes[np.argmin(dists)]
+            candidates = [node for node in nodes[1:] if node.x > 0.05]
+            if candidates:
+                best_node = min(
+                    candidates,
+                    key=lambda node: (node.x - goal_x) ** 2 + (node.y - goal_y) ** 2)
 
         if best_node is None or best_node.parent is None:
-            self.get_logger().warn("No path found!", throttle_duration_sec=2.0)
+            self.get_logger().warn(
+                "No safe path toward the goal in currently observed free space.")
+            self._goal_pose = None
             self._publish_stop()
             return
 
@@ -369,6 +515,20 @@ class RRTStarPlanner(Node):
         # Visualizations
         if self._show_markers:
             self._publish_visuals(path_nodes, nodes, goal_x, goal_y)
+
+    @staticmethod
+    def _turn_is_feasible_at(incoming_parent, node, outgoing_child, max_heading_change):
+        if incoming_parent is None:
+            incoming_yaw = 0.0
+        else:
+            incoming_yaw = math.atan2(
+                node.y - incoming_parent.y, node.x - incoming_parent.x)
+        outgoing_yaw = math.atan2(
+            outgoing_child.y - node.y, outgoing_child.x - node.x)
+        difference = math.atan2(
+            math.sin(outgoing_yaw - incoming_yaw),
+            math.cos(outgoing_yaw - incoming_yaw))
+        return abs(difference) <= max_heading_change
 
     def _execute_path(self, path_nodes):
         """Pure Pursuit path following."""

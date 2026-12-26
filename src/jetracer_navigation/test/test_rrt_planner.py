@@ -8,7 +8,12 @@ pytest.importorskip("rclpy")
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
 
-from rrt_star_planner import RRTStarPlanner, RRTNode
+from rrt_star_planner import (
+    RRTStarPlanner,
+    RRTNode,
+    limit_goal_distance,
+    transform_point_2d,
+)
 
 class MockNode(RRTStarPlanner):
     """Mock the node to avoid initializing the full ROS 2 networking during PyTest."""
@@ -20,8 +25,8 @@ class MockNode(RRTStarPlanner):
         self._origin_x = -0.6
         self._origin_y = -3.0
         
-        # Create an empty grid
-        self._grid = np.zeros((self._gh, self._gw), dtype=np.int8)
+        # Unobserved space must not be treated as drivable.
+        self._grid = np.full((self._gh, self._gw), -1, dtype=np.int8)
 
 def test_world_to_grid():
     planner = MockNode()
@@ -38,11 +43,19 @@ def test_world_to_grid():
 
 def test_collision_free():
     planner = MockNode()
-    
-    # Empty grid, path should be valid
+    planner._grid[59:62, 11:34] = 0
+
     n1 = RRTNode(0.0, 0.0)
     n2 = RRTNode(1.0, 0.0)
     assert planner._check_collision(n1, n2) is True
+
+
+def test_unknown_cells_are_not_drivable():
+    planner = MockNode()
+    assert planner._is_valid(0.5, 0.0) is False
+    planner._grid[60, 22] = 0
+    assert planner._is_valid(0.5, 0.0) is True
+
 
 def test_collision_blocked():
     planner = MockNode()
@@ -61,3 +74,33 @@ def test_out_of_bounds():
     # x=10m is outside the 6x6 grid
     assert planner._is_valid(10.0, 0.0) is False
     assert planner._is_valid(0.0, 10.0) is False
+    assert planner._is_valid(-0.61, 0.0) is False
+
+
+def test_lidar_ray_marks_free_cells_and_obstacle_endpoint():
+    planner = MockNode()
+    planner._mark_ray(planner._grid, 0.0, 0.0, 1.0, 0.0, True)
+
+    assert planner._grid[60, 22] == 0
+    assert planner._grid[60, 32] == 100
+    assert planner._grid[61, 22] == -1
+
+
+def test_goal_transform_and_local_horizon():
+    x, y = transform_point_2d(1.0, 0.0, 2.0, -1.0, np.pi / 2.0)
+    assert x == pytest.approx(2.0)
+    assert y == pytest.approx(0.0)
+
+    assert limit_goal_distance(1.0, 0.0, 2.0) == (1.0, 0.0)
+    x, y = limit_goal_distance(3.0, 4.0, 2.0)
+    assert x == pytest.approx(1.2)
+    assert y == pytest.approx(1.6)
+
+
+def test_first_tree_edge_respects_turning_limit():
+    root = RRTNode(0.0, 0.0)
+    straight = RRTNode(0.25, 0.0)
+    sharp_turn = RRTNode(0.0, 0.25)
+
+    assert RRTStarPlanner._turn_is_feasible_at(None, root, straight, 0.6)
+    assert not RRTStarPlanner._turn_is_feasible_at(None, root, sharp_turn, 0.6)

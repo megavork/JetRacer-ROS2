@@ -19,6 +19,11 @@ def generate_launch_description() -> LaunchDescription:
         params_file,
         {'use_sim_time': ParameterValue(use_sim_time, value_type=bool)},
     ]
+    bt_xml_file = PathJoinSubstitution([
+        FindPackageShare('nav2_bt_navigator'),
+        'behavior_trees',
+        'navigate_w_replanning_time.xml',
+    ])
 
     return LaunchDescription([
         DeclareLaunchArgument(
@@ -85,20 +90,14 @@ def generate_launch_description() -> LaunchDescription:
             remappings=[('cmd_vel', 'cmd_vel_nav')],
         ),
         Node(
-            package='nav2_behaviors',
-            executable='behavior_server',
-            name='behavior_server',
-            output='screen',
-            parameters=common_parameters,
-        ),
-        Node(
             package='nav2_bt_navigator',
             executable='bt_navigator',
             name='bt_navigator',
             output='screen',
-            parameters=common_parameters,
+            parameters=common_parameters + [{
+                'default_bt_xml_filename': bt_xml_file,
+            }],
         ),
-
         Node(
             package='jetracer_navigation',
             executable='multipoint_nav.py',
@@ -123,7 +122,6 @@ def generate_launch_description() -> LaunchDescription:
                     'amcl',
                     'planner_server',
                     'controller_server',
-                    'behavior_server',
                     'bt_navigator',
                 ],
             }],

@@ -1,88 +1,115 @@
 # 14. RRT* LiDAR Local Planner
 
-The JetRacer autonomous stack includes an **RRT* (Rapidly-exploring Random Tree Star)** based local planner. This module allows the vehicle to safely navigate around obstacles using LiDAR data, without requiring a pre-built global map or full SLAM integration.
+The project RRT* node can follow a goal selected in RViz while avoiding
+obstacles visible in the current LiDAR scan. It is a **local planner**, not a
+global route planner: it does not plan through the full `/map` or decide how to
+travel between distant rooms.
 
-## Architecture
+## What the node does
 
-The `rrt_star_planner.py` node handles both the local occupancy grid generation and the path planning algorithm. It also includes a native Pure Pursuit controller to steer the JetRacer along the generated path.
+1. Subscribes to `scan` and transforms each LiDAR ray into `base_footprint`.
+2. Builds a 6 × 6 m egocentric occupancy grid. Ray segments are marked free,
+   ray hits are occupied, and cells without scan evidence remain unknown.
+3. Receives RViz `PoseStamped` goals on `/goal_pose`, transforms them from their
+   frame (normally `map`) into the robot frame, and plans toward a waypoint up
+   to 2 m away.
+4. Uses RRT* to find a collision-free path through known free cells, then
+   follows that path using the existing Pure Pursuit controller.
+5. Publishes the steering/throttle command on `cmd_vel_rrt` (mux priority 6).
 
-```mermaid
-graph TD
-    subgraph Inputs
-        SCAN[sensor_msgs/LaserScan]
-        ODOM[nav_msgs/Odometry]
-        TF[tf2_ros base_footprint]
-    end
+The selected goal's orientation is currently ignored. The robot must be facing
+generally toward the goal; goals behind the vehicle are rejected. If a path
+cannot be found in observed free space, the planner stops and clears that goal.
+Select a new, closer goal after checking the scan and local grid.
 
-    subgraph rrt_star_planner Node
-        GRID[Local Occupancy Grid Builder]
-        RRT[RRT* Path Generation]
-        PP[Pure Pursuit Controller]
-        
-        SCAN -->|Transform| GRID
-        TF --> GRID
-        GRID --> RRT
-        RRT -->|Collision Free Path| PP
-        ODOM --> PP
-    end
+## First hardware test
 
-    subgraph Outputs
-        MUX[twist_mux Priority 6]
-        RVIZ[RViz2 Markers & Grid]
-        
-        PP -->|cmd_vel_rrt| MUX
-        GRID --> RVIZ
-        RRT --> RVIZ
-    end
-```
+Use the already-running SLAM/base/LiDAR stack. **Do not start a second
+`autonomy.launch.py` with its base or LiDAR enabled**; that would try to start
+hardware that is already running.
 
-## How It Works
+On the Jetson, first build the changed packages and run the focused planner
+tests while the robot is stationary:
 
-1. **Local Grid**: The planner maintains an egocentric (robot-centered) 2D occupancy grid, typically 6x6 meters with a 5cm resolution.
-2. **Obstacle Inflation**: Laser scan points are plotted onto the grid and inflated by an `inflation_radius` (e.g., 0.35m) to ensure the vehicle body clears obstacles.
-3. **Goal Seeking**: If no explicit goal is provided, the planner attempts to drive straight ahead (exploratory goal). If the straight path is blocked, it samples random reachable points in the forward hemisphere.
-4. **RRT* Execution**: The planner grows a tree of reachable states, optimizing the path cost (distance) and respecting simple kinematic constraints (preventing turns sharper than 45 degrees).
-5. **Pure Pursuit Tracking**: The integrated controller calculates an Ackermann steering angle to follow the generated path, scaling the throttle down when cornering sharply.
-
-## Usage
-
-The RRT* planner is completely optional and disabled by default.
-
-To start the planner on hardware:
 ```bash
-ros2 launch jetracer_bringup autonomy.launch.py start_rrt:=true start_lane_following:=false
+cd /workspaces/JetRacer-ROS2
+source /opt/ros/foxy/setup.bash
+colcon build --symlink-install --packages-select \
+  jetracer_navigation jetracer_bringup jetracer_description
+source install/setup.bash
+colcon test --packages-select jetracer_navigation \
+  --ctest-args -R test_rrt_planner --output-on-failure
+colcon test-result --verbose
 ```
 
-To run it in simulation:
+Continue only if the build succeeds and the RRT tests pass. If the changes are
+not yet present in `/workspaces/JetRacer-ROS2`, synchronize them there before
+building; this assistant cannot copy files to the Jetson.
+
+Open another Jetson terminal for LiDAR collision protection:
+
 ```bash
-# Terminal 1
-ros2 launch jetracer_gazebo simulation.launch.py gui:=true use_rviz:=true
-
-# Terminal 2
-ros2 launch jetracer_bringup autonomy.launch.py start_camera:=false start_base:=false start_lidar:=false use_sim_time:=true start_rrt:=true start_lane_following:=false
+ros2 run jetracer_behavior collision_assurance --ros-args \
+  --params-file /workspaces/JetRacer-ROS2/src/jetracer_bringup/config/main_config.yaml
 ```
 
-> [!IMPORTANT]
-> The RRT* planner operates at **Priority 6** in the `twist_mux`. If both `start_lane_following` and `start_rrt` are true, the RRT* planner will take precedence over the lane follower, allowing obstacle avoidance to override the centerline tracking.
+Open a third Jetson terminal for the planner. The lower speed override is
+deliberately conservative for the first trial:
 
-## Configuration Parameters
+```bash
+ros2 run jetracer_navigation rrt_star_planner.py --ros-args \
+  --params-file /workspaces/JetRacer-ROS2/src/jetracer_bringup/config/main_config.yaml \
+  -p start:=true -p max_speed:=0.08 -p safe_mode_max_speed_ms:=0.08
+```
 
-Parameters are centralized in `src/jetracer_bringup/config/main_config.yaml`.
+Before asking the robot to move, check that `/scan` is live, `/goal_pose` has a
+subscriber, and collision protection is running:
 
-| Parameter | Default | Description |
+```bash
+ros2 topic hz /scan
+ros2 topic info /goal_pose
+ros2 node list
+```
+
+In RViz, use **2D Goal Pose** to choose a point about 0.5–1 m ahead, in a clear
+area already visible in the LiDAR scan. Keep the robot's physical power switch
+within reach and stay beside it. Have a working teleop control ready; teleop
+has higher mux priority than RRT and can override it.
+
+The RViz `RRTLocalGrid` display shows known free/occupied/unknown cells, and
+`RRTPath` shows the current local path. A goal that disappears without motion
+usually means the scan is stale, the goal is behind the vehicle, or no safe
+path could be found; read the RRT terminal message before selecting a closer
+goal.
+
+To disable the planner while it remains connected:
+
+```bash
+ros2 param set /rrt_star_planner start false
+```
+
+Then stop the terminal processes with `Ctrl+C`. Do not test unattended.
+
+## Configuration
+
+Parameters are in `src/jetracer_bringup/config/main_config.yaml`.
+
+| Parameter | Initial value | Purpose |
 | :--- | :--- | :--- |
-| `planning_frequency` | `10.0` | Hz at which the planner generates a new path. |
-| `max_planning_time_ms` | `30` | Maximum time allowed for RRT* execution to ensure real-time performance. |
-| `max_iterations` | `400` | Maximum nodes added to the RRT* tree. |
-| `grid_resolution` | `0.05` | Meters per cell in the local grid. |
-| `inflation_radius` | `0.35` | Meters to inflate obstacles. Must be > half the robot width. |
-| `step_size` | `0.25` | Distance between nodes in the RRT* tree. |
-| `pure_pursuit_lookahead` | `0.6` | Lookahead distance for the tracking controller. |
-| `max_speed` | `0.3` | Base forward velocity when path is straight. |
+| `grid_resolution` | `0.05` m | Cell size in the local occupancy grid. |
+| `inflation_radius` | `0.35` m | Clearance around LiDAR obstacle hits. |
+| `local_goal_horizon` | `2.0` m | Maximum distance of each local planning waypoint. |
+| `step_size` | `0.25` m | Distance between RRT* tree nodes. |
+| `min_turning_radius` | `0.40` m | Ackermann turning constraint used during tree growth. |
+| `wheelbase` | `0.255` m | JetRacer wheelbase used by Pure Pursuit. |
+| `max_speed` | `0.10` m/s | Conservative default speed; the first-test command overrides it to `0.08` m/s. |
+| `scan_stride` | `2` | Use every second LiDAR beam while retaining useful free-space coverage. |
 
-## Safety Mechanisms
+Unknown grid cells are not traversable. The grid is local and rebuilt from
+recent LiDAR data; it is not the persistent SLAM map. For now, choose short goals
+in the currently observed area. Global planning across rooms, recovery
+behaviors, and goal orientation control are future work.
 
-The RRT* module implements several safety fallbacks:
-1. **Stale LiDAR**: If the `/scan` topic stops updating for > 1 second, the node publishes zero-velocity commands.
-2. **Blocked Path**: If no path can be found after `max_iterations` or `max_planning_time_ms`, the vehicle halts.
-3. **Supervisor Override**: The `safety_supervisor` (Priority 255) and `collision_assurance` (Priority 8) remain active and can physically halt the vehicle if it gets too close to a wall, regardless of the planner's intent.
+The `collision_assurance` node provides an independent LiDAR stop, while the
+existing `safety_supervisor` and `twist_mux` retain their higher-priority stop
+behavior.

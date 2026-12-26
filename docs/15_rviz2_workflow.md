@@ -16,6 +16,86 @@ Jetson Nano  ──ROS 2 DDS──▶  Laptop (Ubuntu / WSL2)
 
 ---
 
+## Live LiDAR Mapping (Jetson + Windows WSL)
+
+This is the tested manual-mapping workflow. Keep the SLAM launch running while
+you drive; RViz on Windows displays the live map.
+
+### 1. Start SLAM on the Jetson
+
+Open a container shell if needed:
+
+```bash
+docker exec -it jetracer_workspace bash
+```
+
+In the container, source the ROS and workspace environments, then start the
+integrated hardware, LiDAR, and SLAM launch:
+
+```bash
+source /opt/ros/foxy/setup.bash
+source /workspaces/JetRacer-ROS2/install/setup.bash
+ros2 launch jetracer_bringup slam.launch.py use_rviz:=false
+```
+
+Leave this terminal running. This profile may also report that
+`nvarguscamerasrc` is unavailable; the camera is not required for LiDAR-only
+SLAM. Confirm `/map` is being published before continuing.
+
+### 2. Start keyboard teleop in a second Jetson terminal
+
+Open another interactive container shell (`docker exec -it`, so the process has
+a terminal), source the environments, and start teleop directly:
+
+```bash
+source /opt/ros/foxy/setup.bash
+source /workspaces/JetRacer-ROS2/install/setup.bash
+ros2 run jetracer_teleop teleop_key.py --ros-args -p speed:=0.1 -p turn:=0.2
+```
+
+Use short key presses: `i` drives forward, `u`/`o` steer while moving, and `k`
+sends stop. `Ctrl+C` stops teleop. The launch-file form of this keyboard teleop
+does not provide a usable keyboard terminal in this setup.
+
+Do not start `autonomy.launch.py` or enable `/rrt_star_planner` during manual
+mapping; an active autonomous source could resume control when teleop stops.
+
+### 3. View the map from Windows
+
+In PowerShell, enter the Foxy WSL distribution:
+
+```powershell
+wsl -d JetRacer-Foxy
+```
+
+In the WSL shell, source ROS, set the shared domain ID, and verify discovery:
+
+```bash
+source /opt/ros/foxy/setup.bash
+export ROS_DOMAIN_ID=0
+ros2 topic info /map
+```
+
+`/map` should have a publisher. Optionally check its rate; expect about
+`0.33 Hz`. Stop this command with `Ctrl+C` before continuing:
+
+```bash
+ros2 topic hz /map
+```
+
+Start RViz:
+
+```bash
+rviz2 -d /mnt/d/Jetson/JetRacer-ROS2/src/jetracer_description/rviz/slam.rviz -f map
+```
+
+The WSL `.wslconfig` must contain `[wsl2]` and `networkingMode=mirrored`; after
+changing this file, run `wsl --shutdown` in PowerShell. Set `ROS_DOMAIN_ID=0`
+on both machines. This is a live map and is not saved to disk by these
+commands.
+
+---
+
 ## Quick Start
 
 ### On the Jetson Nano

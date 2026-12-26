@@ -98,10 +98,13 @@ rrt_star_planner:
     inflation_radius: 0.35
     search_radius: 0.5
     pure_pursuit_lookahead: 0.6
-    max_speed: 0.3
-    safe_mode_max_speed_ms: 0.20
-    wheelbase: 0.14
+    max_speed: 0.10
+    safe_mode_max_speed_ms: 0.10
+    wheelbase: 0.255
     max_steering_angle: 0.6
+    min_turning_radius: 0.40
+    local_goal_horizon: 2.0
+    scan_stride: 2
 
 foxglove_bridge:
   ros__parameters:
