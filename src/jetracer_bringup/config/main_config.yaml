@@ -100,7 +100,7 @@ rrt_star_planner:
     pure_pursuit_lookahead: 0.6
     max_speed: 0.3
     safe_mode_max_speed_ms: 0.20
-    wheelbase: 0.14
+    wheelbase: 0.255
     max_steering_angle: 0.6
 
 foxglove_bridge:

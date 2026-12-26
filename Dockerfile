@@ -34,15 +34,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-venv \
     python3-opencv \
     python3-pyaudio \
-    python3-rosdep \
-    python3-vcstool \
-    python3-colcon-common-extensions \
     && locale-gen en_US en_US.UTF-8 \
     && update-locale LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 \
     && rm -rf /var/lib/apt/lists/*
 
 ENV LANG=en_US.UTF-8
 ENV LC_ALL=en_US.UTF-8
+
+RUN add-apt-repository -y universe
 
 # --------------------------------------------------------------------
 # Add ROS 2 Foxy apt repository
@@ -75,6 +74,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-${ROS_DISTRO}-twist-mux \
     ros-${ROS_DISTRO}-rplidar-ros \
     ros-${ROS_DISTRO}-gscam \
+    python3-rosdep \
+    python3-vcstool \
+    python3-colcon-common-extensions \
     && rm -rf /var/lib/apt/lists/*
 
 # --------------------------------------------------------------------
@@ -98,7 +100,8 @@ RUN apt-get update && \
 # --------------------------------------------------------------------
 COPY requirements.txt /tmp/requirements.txt
 
-RUN python3 -m pip install --no-cache-dir --upgrade pip setuptools wheel && \
+RUN python3 -m pip install --no-cache-dir --upgrade \
+    pip setuptools wheel importlib-metadata==8.5.0 packaging==24.2 && \
     if [ -s /tmp/requirements.txt ]; then \
         python3 -m pip install --no-cache-dir -r /tmp/requirements.txt; \
     else \

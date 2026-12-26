@@ -8,6 +8,8 @@ inside this cone registers an obstacle below the minimum distance threshold,
 it aggressively overtakes the twist_mux (Priority 8) to halt the motors.
 """
 
+from __future__ import annotations
+
 import math
 
 import rclpy

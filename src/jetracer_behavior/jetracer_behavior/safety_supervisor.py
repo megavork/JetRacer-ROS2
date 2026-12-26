@@ -147,6 +147,14 @@ class SafetySupervisorNode(Node):
         hardware_failed = False
 
         for status in msg.status:
+            level = status.level
+            if isinstance(level, (bytes, bytearray)):
+                if len(level) != 1:
+                    self.get_logger().error(
+                        f"Unexpected DiagnosticStatus.level: {level!r}")
+                    level = DiagnosticStatus.ERROR
+                else:
+                    level = level[0]
             if 'Thermal' in status.name:
                 measured_temp = None
                 for kv in status.values:
@@ -157,12 +165,12 @@ class SafetySupervisorNode(Node):
                             measured_temp = None
                         break
                 thermal_critical = (
-                    status.level == DiagnosticStatus.ERROR or
+                    level == DiagnosticStatus.ERROR or
                     (measured_temp is not None and
                      measured_temp >= self.get_parameter('max_temp').value)
                 )
             if 'Serial Connection' in status.name:
-                hardware_failed = status.level == DiagnosticStatus.ERROR
+                hardware_failed = level == DiagnosticStatus.ERROR
 
         self._set_fault('thermal_critical', thermal_critical, "THERMAL CRITICAL: Safety halt engaged.")
         self._set_fault('hardware_failed', hardware_failed, "HARDWARE LINK FAILED: Safety halt engaged.")

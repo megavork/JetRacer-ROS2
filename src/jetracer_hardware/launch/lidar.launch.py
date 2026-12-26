@@ -11,10 +11,9 @@ def generate_launch_description() -> LaunchDescription:
     frame_id = LaunchConfiguration('frame_id')
     inverted = LaunchConfiguration('inverted')
     angle_compensate = LaunchConfiguration('angle_compensate')
-    scan_mode = LaunchConfiguration('scan_mode')
 
     return LaunchDescription([
-        DeclareLaunchArgument('serial_port', default_value='/dev/ttyACM1'),
+        DeclareLaunchArgument('serial_port', default_value='/dev/serial/by-id/usb-TinyUSB_TinyUSB_Device_123456-if02'),
         DeclareLaunchArgument('serial_baudrate', default_value='115200'),
         DeclareLaunchArgument('frame_id', default_value='laser_link'),
         DeclareLaunchArgument('inverted', default_value='false'),
@@ -22,7 +21,7 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument('scan_mode', default_value='Standard'),
         Node(
             package='rplidar_ros',
-            executable='rplidar_node',
+            executable='rplidar_composition',
             name='rplidar_node',
             output='screen',
             parameters=[{
@@ -30,8 +29,7 @@ def generate_launch_description() -> LaunchDescription:
                 'serial_baudrate': ParameterValue(serial_baudrate, value_type=int),
                 'frame_id': frame_id,
                 'inverted': ParameterValue(inverted, value_type=bool),
-                'angle_compensate': ParameterValue(angle_compensate, value_type=bool),
-                'scan_mode': scan_mode,
+                'angle_compensate': ParameterValue(angle_compensate, value_type=bool)
             }],
         ),
     ])

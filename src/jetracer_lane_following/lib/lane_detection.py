@@ -17,7 +17,7 @@ import numpy as np
 __all__ = ["LaneDetection", "LaneDetectionResult"]
 
 
-@dataclass(slots=True)
+@dataclass
 class LaneDetectionResult:
     left_fit: np.ndarray | None
     right_fit: np.ndarray | None

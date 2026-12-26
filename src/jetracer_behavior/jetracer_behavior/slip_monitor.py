@@ -7,6 +7,8 @@ yaw rate derived from wheel encoders (Odometry). Significant divergence indicate
 wheel slip (drifting or spinning), which can corrupt localization and navigation.
 """
 
+from __future__ import annotations
+
 import math
 
 import rclpy

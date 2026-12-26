@@ -18,7 +18,7 @@ import numpy as np
 __all__ = ["WaypointPlan", "target_speed_prediction", "waypoint_prediction"]
 
 
-@dataclass(slots=True)
+@dataclass
 class WaypointPlan:
     """Container for the planned centerline in multiple coordinate systems."""
 

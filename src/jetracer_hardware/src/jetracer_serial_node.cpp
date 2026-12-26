@@ -31,6 +31,12 @@
 #include "tf2_geometry_msgs/tf2_geometry_msgs.h"
 #include "tf2_ros/transform_broadcaster.h"
 
+#include <cerrno>
+#include <fcntl.h>
+#include <linux/i2c-dev.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
 namespace
 {
 constexpr uint8_t kHead1 = 0xAA;
@@ -131,6 +137,7 @@ public:
         "Serial port will not be opened and commands will NOT be sent to motors.");
     } else {
       open_serial_port();
+      open_ina219();
       send_coefficient();
       send_params();
       serial_thread_ = std::thread(&JetRacerSerialNode::serial_task, this);
@@ -172,6 +179,10 @@ public:
     
     if (serial_thread_.joinable()) {
       serial_thread_.join();
+    }
+    if (ina219_fd_ >= 0) {
+      ::close(ina219_fd_);
+      ina219_fd_ = -1;
     }
   }
 
@@ -220,6 +231,63 @@ private:
     serial_port_.set_option(boost::asio::serial_port::character_size(8));
 
     RCLCPP_INFO(get_logger(), "Opened serial port %s at %d baud.", port_name_.c_str(), baud_rate_);
+  }
+
+  void open_ina219()
+  {
+    ina219_fd_ = ::open("/dev/i2c-1", O_RDWR | O_CLOEXEC);
+
+    if (ina219_fd_ < 0) {
+      RCLCPP_ERROR(
+        get_logger(), "Cannot open /dev/i2c-1: %s", std::strerror(errno));
+      return;
+    }
+
+    if (::ioctl(ina219_fd_, I2C_SLAVE, 0x41) < 0) {
+      RCLCPP_ERROR(
+        get_logger(), "Cannot select INA219 at I2C address 0x41: %s",
+        std::strerror(errno));
+      ::close(ina219_fd_);
+      ina219_fd_ = -1;
+      return;
+    }
+
+    RCLCPP_INFO(get_logger(), "INA219 selected on /dev/i2c-1 at 0x41.");
+  }
+  bool read_ina219_voltage(double & voltage)
+  {
+    voltage = 0.0;
+
+    if (ina219_fd_ < 0) {
+      return false;
+    }
+
+    const std::uint8_t register_address = 0x02;
+    if (::write(ina219_fd_, &register_address, 1) != 1) {
+      return false;
+    }
+    std::uint8_t data[2]{};
+
+    if (::read(ina219_fd_, data, sizeof(data)) !=
+      static_cast<ssize_t>(sizeof(data)))
+    {
+      return false;
+    }
+
+    const std::uint16_t raw =
+      (static_cast<std::uint16_t>(data[0]) << 8U) |
+      static_cast<std::uint16_t>(data[1]);
+
+    const double measured_voltage =
+      static_cast<double>((raw >> 3U) & 0x1FFFU) * 0.004;
+
+    if (!std::isfinite(measured_voltage) ||
+      measured_voltage < 6.0 || measured_voltage > 16.0)
+    {
+      return false;
+    }
+    voltage = measured_voltage;
+    return true;
   }
 
   void cmd_callback(const geometry_msgs::msg::Twist::SharedPtr msg)
@@ -609,8 +677,15 @@ private:
     publish_motor_value(left_setpoint_pub_, decode_int16(data[38], data[39]));
     publish_motor_value(right_setpoint_pub_, decode_int16(data[40], data[41]));
 
-    const double voltage = static_cast<double>(decode_int16(data[16], data[17])) / 1000.0;
-    const double current = static_cast<double>(decode_int16(data[18], data[19])) / 1000.0;
+    double voltage = 0.0;
+
+    if (!read_ina219_voltage(voltage)) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "INA219 read failed; publishing 0 V to keep battery safety active.");
+    }
+    const double current =
+      static_cast<double>(decode_int16(data[18], data[19])) / 1000.0;
     publish_battery_state(voltage, current);
 
     const double rear_left_linear_speed =
@@ -829,6 +904,7 @@ private:
   std::shared_ptr<diagnostic_updater::Updater> diagnostic_updater_;
 
   std::string port_name_;
+  int ina219_fd_{-1};
   int baud_rate_{};
   bool publish_odom_transform_{};
   std::string odom_frame_id_;

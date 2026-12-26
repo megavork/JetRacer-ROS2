@@ -4,7 +4,7 @@ import socket
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import BatteryState
-from diagnostic_msgs.msg import DiagnosticArray
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 from geometry_msgs.msg import Twist
 from std_msgs.msg import String
 
@@ -86,7 +86,16 @@ class OledNode(Node):
                 for kv in status.values:
                     if kv.key == 'Temperature (C)':
                         self._temp = float(kv.value)
-            if status.level >= 2: # ERROR or CRITICAL
+            
+            level = status.level
+            if isinstance(level, (bytes, bytearray)):
+                if len(level) != 1:
+                    self.get_logger().error(
+                        f"Unexpected DiagnosticStatus.level: {level!r}")
+                    level = DiagnosticStatus.ERROR
+                else:
+                    level = level[0]
+            if level >= 2:  # ERROR or CRITICAL
                 faults.append(status.name.split(':')[-1].strip())
         self._faults = faults[:2] # Only show first 2 faults
 
