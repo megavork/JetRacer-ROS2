@@ -348,11 +348,29 @@ class RRTStarPlanner(Node):
             end_y = ty + ray_range * math.sin(angle)
             self._mark_ray(grid, tx, ty, end_x, end_y, hit)
 
+        raw_occupied_y, raw_occupied_x = np.nonzero(grid == 100)
+        start_gx, start_gy = self._world_to_grid(0.0, 0.0)
+        near_start = (
+            (np.abs(raw_occupied_x - start_gx) <= self._inflate_cells)
+            & (np.abs(raw_occupied_y - start_gy) <= self._inflate_cells)
+        )
+        if np.any(near_start):
+            hit_x = self._origin_x + (raw_occupied_x[near_start] + 0.5) * self._res
+            hit_y = self._origin_y + (raw_occupied_y[near_start] + 0.5) * self._res
+            distances = np.hypot(hit_x, hit_y)
+            nearest = int(np.argmin(distances))
+            self.get_logger().warn(
+                f"Raw hit near RRT start: "
+                f"x={hit_x[nearest]:.2f} m, y={hit_y[nearest]:.2f} m, "
+                f"distance={distances[nearest]:.2f} m, "
+                f"angle={math.degrees(math.atan2(hit_y[nearest], hit_x[nearest])):.1f} deg",
+                throttle_duration_sec=5.0,
+            )
+
         if self._inflate_cells > 0:
-            occupied_y, occupied_x = np.nonzero(grid == 100)
             inflated = np.copy(grid)
             radius = self._inflate_cells
-            for y, x in zip(occupied_y, occupied_x):
+            for y, x in zip(raw_occupied_y, raw_occupied_x):
                 for dy in range(-radius, radius + 1):
                     for dx in range(-radius, radius + 1):
                         if dx * dx + dy * dy > radius * radius:
@@ -365,43 +383,11 @@ class RRTStarPlanner(Node):
         self._grid = grid
         self._last_scan_time = time.monotonic()
 
-            start_gx, start_gy = self._world_to_grid(0.0, 0.0)
-            near_start = (
-                (np.abs(g_xs - start_gx) <= self._inflate_cells)
-                & (np.abs(g_ys - start_gy) <= self._inflate_cells)
-            )
-
-            if np.any(near_start):
-                hit_x = self._origin_x + (g_xs[near_start] + 0.5) * self._res
-                hit_y = self._origin_y + (g_ys[near_start] + 0.5) * self._res
-                distances = np.hypot(hit_x, hit_y)
-                nearest = int(np.argmin(distances))
-                self.get_logger().warn(
-                    f"Raw hit near RRT start: "
-                    f"x={hit_x[nearest]:.2f} m, y={hit_y[nearest]:.2f} m, "
-                    f"distance={distances[nearest]:.2f} m, "
-                    f"angle={math.degrees(math.atan2(hit_y[nearest], hit_x[nearest])):.1f} deg",
-                    throttle_duration_sec=5.0,
-                )
-
-            gx, gy = self._world_to_grid(0.0, 0.0)
-            self.get_logger().warn(
-                f"RRT start cell [{gx}, {gy}] = {int(grid[gy, gx])}",
-                throttle_duration_sec=5.0,
-            )
-
-            # Publish OccupancyGrid for visualization
-            if self._show_markers:
-                grid_msg = OccupancyGrid()
-                grid_msg.header.stamp = self.get_clock().now().to_msg()
-                grid_msg.header.frame_id = self._base_frame
-                grid_msg.info.resolution = self._res
-                grid_msg.info.width = self._gw
-                grid_msg.info.height = self._gh
-                grid_msg.info.origin.position.x = self._origin_x
-                grid_msg.info.origin.position.y = self._origin_y
-                grid_msg.data = grid.flatten().tolist()
-                self._grid_pub.publish(grid_msg)
+        gx, gy = self._world_to_grid(0.0, 0.0)
+        self.get_logger().warn(
+            f"RRT start cell [{gx}, {gy}] = {int(grid[gy, gx])}",
+            throttle_duration_sec=5.0,
+        )
 
         if self._show_markers:
             grid_msg = OccupancyGrid()
