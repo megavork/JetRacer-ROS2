@@ -4,6 +4,8 @@ import sys
 import numpy as np
 import pytest
 
+from types import SimpleNamespace
+
 pytest.importorskip("rclpy")
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
@@ -13,6 +15,7 @@ from rrt_star_planner import (
     RRTNode,
     limit_goal_distance,
     transform_point_2d,
+    transform_laser_point_2d,
 )
 
 class MockNode(RRTStarPlanner):
@@ -27,6 +30,17 @@ class MockNode(RRTStarPlanner):
         
         # Unobserved space must not be treated as drivable.
         self._grid = np.full((self._gh, self._gw), -1, dtype=np.int8)
+
+def test_laser_point_transform_preserves_lateral_side():
+    translation = SimpleNamespace(x=0.0, y=0.0)
+    rotation = SimpleNamespace(x=0.0, y=1.0, z=0.0, w=0.0)
+
+    assert transform_laser_point_2d(
+        1.0, 0.0, translation, rotation
+    ) == pytest.approx((-1.0, 0.0))
+    assert transform_laser_point_2d(
+        0.0, 1.0, translation, rotation
+    ) == pytest.approx((0.0, 1.0))
 
 def test_world_to_grid():
     planner = MockNode()
@@ -52,9 +66,9 @@ def test_collision_free():
 
 def test_unknown_cells_are_not_drivable():
     planner = MockNode()
-    assert planner._is_valid(0.5, 0.0) is False
+    assert not planner._is_valid(0.5, 0.0)
     planner._grid[60, 22] = 0
-    assert planner._is_valid(0.5, 0.0) is True
+    assert planner._is_valid(0.5, 0.0)
 
 
 def test_collision_blocked():

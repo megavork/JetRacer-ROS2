@@ -91,45 +91,50 @@ class CollisionAssuranceNode(Node):
         self._cone_offset = max(min(raw_offset, self._cone_rad), -self._cone_rad)
 
     def _scan_callback(self, msg: LaserScan) -> None:
-        """
-        Parses the RPLidar geometry matrix.
-        Maps the polar distances to Cartesian equivalents via angular increments.
-        """
-        # Expert TF integration: Dynamically read LiDAR rotation assuming geometry might change
         try:
-            trans = self._tf_buffer.lookup_transform('base_footprint', msg.header.frame_id, rclpy.time.Time())
+            trans = self._tf_buffer.lookup_transform(
+                'base_footprint', msg.header.frame_id, rclpy.time.Time())
+        except tf2_ros.TransformException as error:
+            self.get_logger().error(f"Cannot transform scan: {error}")
+            blocked = True
+        else:
             q = trans.transform.rotation
-            # Manual euler from quaternion for yaw (Z-axis rotation) to avoid tf_transformations pkg dependency
-            siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-            cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-            yaw_offset = math.atan2(siny_cosp, cosy_cosp)
-        except Exception:
-            # Fallback to zero if TF tree is missing
-            yaw_offset = 0.0
+            translation = trans.transform.translation
+            blocked = False
+            angle = msg.angle_min
 
-        blocked: bool = False
-        angle: float = msg.angle_min
+            for r in msg.ranges:
+                if math.isfinite(r) and msg.range_min < r < msg.range_max:
+                    lx = r * math.cos(angle)
+                    ly = r * math.sin(angle)
 
-        for r in msg.ranges:
-            # Guard: skip inf, nan, below range_min, and at/above range_max
-            # (many LiDAR drivers encode out-of-range returns as range_max, not inf)
-            if (not math.isinf(r) and not math.isnan(r)
-                    and r > msg.range_min and r < msg.range_max):
+                    base_x = translation.x + (
+                        (1.0 - 2.0 * (q.y * q.y + q.z * q.z)) * lx
+                        + 2.0 * (q.x * q.y - q.z * q.w) * ly
+                    )
+                    base_y = translation.y + (
+                        2.0 * (q.x * q.y + q.z * q.w) * lx
+                        + (1.0 - 2.0 * (q.x * q.x + q.z * q.z)) * ly
+                    )
 
-                # Vector ray against the dynamic base_footprint transformation
-                real_angle = angle + yaw_offset
-                norm_angle: float = math.atan2(math.sin(real_angle), math.cos(real_angle))
+                    point_angle = math.atan2(base_y, base_x)
+                    point_distance = math.hypot(base_x, base_y)
+                    angle_diff = math.atan2(
+                        math.sin(point_angle - self._cone_offset),
+                        math.cos(point_angle - self._cone_offset),
+                    )
 
-                # Apply dynamic frustum logic: check if point is within the shifted cone
-                if abs(norm_angle - self._cone_offset) <= self._cone_rad:
-                    if r < self._min_dist:
+                    if (abs(angle_diff) <= self._cone_rad and
+                            point_distance < self._min_dist):
                         blocked = True
                         break
-            angle += msg.angle_increment
 
-        # Edges trigger logging to trace the state machine manually
+                angle += msg.angle_increment
+
         if blocked and not self._is_blocked:
-            self.get_logger().error(f"COLLISION RISK: Obstacle detected within {self._min_dist}m! Braking!")
+            self.get_logger().error(
+                f"COLLISION RISK: Obstacle detected within "
+                f"{self._min_dist}m! Braking!")
         elif not blocked and self._is_blocked:
             self.get_logger().info("Path clear. Releasing brakes.")
 

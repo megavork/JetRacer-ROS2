@@ -24,6 +24,22 @@ from nav_msgs.msg import OccupancyGrid, Path
 from visualization_msgs.msg import Marker, MarkerArray
 
 
+def transform_laser_point_2d(lx, ly, translation, rotation):
+    qx = rotation.x
+    qy = rotation.y
+    qz = rotation.z
+    qw = rotation.w
+
+    base_x = (
+        (1.0 - 2.0 * (qy * qy + qz * qz)) * lx
+        + 2.0 * (qx * qy - qz * qw) * ly
+    )
+    base_y = (
+        2.0 * (qx * qy + qz * qw) * lx
+        + (1.0 - 2.0 * (qx * qx + qz * qz)) * ly
+    )
+    return translation.x + base_x, translation.y + base_y
+
 def transform_point_2d(x, y, translation_x, translation_y, yaw):
     """Transform an XY point using a planar translation and rotation."""
     cos_yaw = math.cos(yaw)
@@ -317,17 +333,17 @@ class RRTStarPlanner(Node):
             return
 
         rotation = trans.transform.rotation
-        yaw = math.atan2(
-            2.0 * (rotation.w * rotation.z + rotation.x * rotation.y),
-            1.0 - 2.0 * (rotation.y * rotation.y + rotation.z * rotation.z))
-        tx = trans.transform.translation.x
-        ty = trans.transform.translation.y
+        translation = trans.transform.translation
+
+        tx = translation.x
+        ty = translation.y
 
         grid = np.full((self._gh, self._gw), -1, dtype=np.int8)
 
         # The known robot footprint is clear unless LiDAR reports a hit there.
         x_centers = self._origin_x + (np.arange(self._gw) + 0.5) * self._res
         y_centers = self._origin_y + (np.arange(self._gh) + 0.5) * self._res
+
         footprint = (
             (np.abs(x_centers[np.newaxis, :]) <= 0.165) &
             (np.abs(y_centers[:, np.newaxis]) <= 0.115))
@@ -343,9 +359,11 @@ class RRTStarPlanner(Node):
                 continue
             hit = math.isfinite(measured_range) and measured_range < msg.range_max
             ray_range = measured_range if hit else msg.range_max
-            angle = msg.angle_min + index * msg.angle_increment + yaw
-            end_x = tx + ray_range * math.cos(angle)
-            end_y = ty + ray_range * math.sin(angle)
+            angle = msg.angle_min + index * msg.angle_increment
+            lx = ray_range * math.cos(angle)
+            ly = ray_range * math.sin(angle)
+            end_x, end_y = transform_laser_point_2d(
+                lx, ly, translation, rotation)
             self._mark_ray(grid, tx, ty, end_x, end_y, hit)
 
         raw_occupied_y, raw_occupied_x = np.nonzero(grid == 100)
