@@ -15,6 +15,8 @@ Improvements over original single-zone version:
     for 'Thermal' in status.name and looks for the 'Temperature (C)' key.
 """
 
+from __future__ import annotations
+
 import glob
 import os
 import time

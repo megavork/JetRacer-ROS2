@@ -5,6 +5,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -22,6 +23,7 @@ def generate_launch_description():
     dry_run = LaunchConfiguration('dry_run')
     safe_mode = LaunchConfiguration('safe_mode')
     debug_mode = LaunchConfiguration('debug_mode')
+    start_foxglove = LaunchConfiguration('start_foxglove')
 
     return LaunchDescription([
         DeclareLaunchArgument(
@@ -97,6 +99,11 @@ def generate_launch_description():
             'debug_mode',
             default_value='false',
             description='Enable debug image publishing on all perception nodes.',
+        ),
+        DeclareLaunchArgument(
+            'start_foxglove',
+            default_value='false',
+            description='Start Foxglove bridge when installed.',
         ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
@@ -210,7 +217,8 @@ def generate_launch_description():
             executable='foxglove_bridge',
             name='foxglove_bridge',
             output='screen',
-            parameters=[config_file]
+            parameters=[config_file],
+            condition=IfCondition(start_foxglove),
         ),
 
         # 5. LiDAR Physical Collision Assurance
@@ -248,7 +256,10 @@ def generate_launch_description():
             parameters=[
                 config_file,
                 {
-                    'start': PythonExpression(["'false' if '", safe_mode, "' == 'true' else 'true'"]),
+                    'start': ParameterValue(
+                        PythonExpression(["'false' if '", safe_mode, "' == 'true' else 'true'"]),
+                        value_type=bool,
+                    ),
                     'dry_run': PythonExpression(["True if '", dry_run, "' == 'true' else False"]),
                     'safe_mode': PythonExpression(["True if '", safe_mode, "' == 'true' else False"]),
                 }

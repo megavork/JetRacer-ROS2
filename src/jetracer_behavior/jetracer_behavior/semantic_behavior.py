@@ -8,7 +8,7 @@ vision_msgs output from the YOLO detection stack. It identifies hazardous object
 If an interception is triggered, it asserts priority control over the JetRacer's
 twist_mux to physically halt the chassis, releasing control gracefully after a cooldown.
 """
-
+from __future__ import annotations
 from typing import Optional
 
 import rclpy
