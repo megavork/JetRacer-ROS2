@@ -26,9 +26,9 @@
     # acceleration" field from a pre-fused source corrupts the EKF estimate.
     # Only fuse: yaw orientation (row4 col3) and yaw rate (row5 col3).
     imu0_config: [false, false, false,
+                  false, false, true,
                   false, false, false,
-                  false, false, false,
-                  false, false, false,
+                  false, false, true,
                   false, false, false]
     imu0_queue_size: 10
     imu0_differential: false
